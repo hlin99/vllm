@@ -12,6 +12,7 @@ This isolates kernel correctness from quantization precision loss,
 allowing much tighter tolerances than comparing against the original bf16.
 """
 
+import json
 import math
 from threading import Lock
 
@@ -21,6 +22,7 @@ import torch.nn.functional as F
 
 import vllm.lora.ops.torch_ops as torch_ops
 import vllm.lora.ops.triton_ops as triton_ops
+import vllm.lora.ops.triton_ops.utils as lora_utils
 from vllm.lora.ops.triton_ops import LoRAKernelMeta
 from vllm.lora.ops.triton_ops.lora_expand_fp8_op import (
     _EXPAND_LORA_SCALE_PTR_DICT,
@@ -904,6 +906,110 @@ def test_lora_shrink_fp8(
         group_k=group_k,
         group_n=group_n,
     )
+
+
+@pytest.fixture(params=[False, True], ids=["default", "tuned"])
+def fp8_batch_invariant(monkeypatch, tmp_path, request):
+    monkeypatch.setattr(lora_utils, "is_batch_invariant", True)
+    if request.param:
+        config = {
+            "block_m": 32,
+            "block_n": 16,
+            "block_k": 256,
+            "split_k": 4,
+            "num_warps": 4,
+            "num_ctas": 1,
+            "num_stages": 2,
+        }
+        by_batch = {
+            "1": {"512": {"16": config}},
+            "128": {"512": {"16": {**config, "block_m": 64}}},
+        }
+        name = torch.cuda.get_device_name().replace(" ", "_").replace("-", "_")
+        (tmp_path / f"{name}_SHRINK.json").write_text(
+            json.dumps({"3": {"1": by_batch, "3": by_batch}})
+        )
+        monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    else:
+        monkeypatch.delenv("VLLM_TUNED_CONFIG_FOLDER", raising=False)
+    lora_utils.load_lora_op_config.cache_clear()
+    lora_utils.get_lora_op_configs.cache_clear()
+    yield
+    lora_utils.load_lora_op_config.cache_clear()
+    lora_utils.get_lora_op_configs.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "quant_mode,group_k,hidden_size,rank",
+    [
+        ("per_tensor", 128, 512, 16),
+        ("per_channel", 128, 512, 16),
+        ("blockwise", 128, 513, 8),
+        ("blockwise", 16, 512, 16),
+    ],
+)
+@pytest.mark.parametrize("nslices", [1, 3])
+def test_lora_shrink_fp8_batch_invariant(
+    fp8_batch_invariant, quant_mode, group_k, hidden_size, rank, nslices
+):
+    set_random_seed(0)
+    data = generate_fp8_shrink_data(
+        1,
+        hidden_size,
+        2,
+        rank,
+        129,
+        nslices,
+        torch.bfloat16,
+        DEVICES[0],
+        quant_mode,
+        group_k,
+        rank,
+    )
+    outputs = []
+    for num_tokens in (1, 31, 33, 127, 128, 129):
+        inputs = data["inputs_fp8"][:num_tokens]
+        a_scale = data["a_scale"]
+        if a_scale.ndim == 2:
+            a_scale = a_scale[:num_tokens]
+        mapping = torch.arange(num_tokens, dtype=torch.int32, device=inputs.device) % 3
+        mapping[1:] -= 1
+        meta = LoRAKernelMeta.make(2, num_tokens, device=inputs.device)
+        meta.prepare_tensors(mapping)
+        out = torch.zeros((nslices, num_tokens, rank), device=inputs.device)
+        triton_ops.lora_shrink_fp8(
+            inputs,
+            data["lora_a_fp8"],
+            out,
+            *meta.meta_args(token_nums=num_tokens, specialize_active_lora=False),
+            0.5,
+            data["b_scales"],
+            a_scale=a_scale,
+            group_k=group_k if quant_mode == "blockwise" else 0,
+            group_n=rank if quant_mode == "blockwise" else 0,
+            use_fp8_w8a8=True,
+            per_channel_quant=quant_mode == "per_channel",
+        )
+        outputs.append(out[:, 0].clone())
+    for output in outputs[1:]:
+        torch.testing.assert_close(output, outputs[0], rtol=0, atol=0)
+    a = data["inputs_fp8"][0].double()
+    if quant_mode == "blockwise":
+        a = a * data["a_scale"][0].double().repeat_interleave(group_k)[:hidden_size]
+    else:
+        a = a * data["a_scale"].flatten()[0].double()
+    for s, weight in enumerate(data["lora_a_fp8"]):
+        b = weight[0].double()
+        scale = data["b_scales"][s][0].double()
+        if quant_mode == "blockwise":
+            scale = scale.repeat_interleave(rank, 0).repeat_interleave(group_k, 1)
+            scale = scale[:rank, :hidden_size]
+        elif quant_mode == "per_channel":
+            scale = scale[:, None]
+        reference = 0.5 * (a @ (b * scale).T)
+        torch.testing.assert_close(
+            outputs[0][s].double(), reference, rtol=1e-4, atol=1e-4
+        )
 
 
 # ============================================================================

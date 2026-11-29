@@ -81,6 +81,7 @@ def fp8_mm_k(
     b_dtype: tl.constexpr,
     USE_GDC: tl.constexpr,
     base_k,
+    K_STEP: tl.constexpr = 0,
 ):
     """FP8-compatible matrix multiplication kernel with quantization support.
     Given a_ptr and b_ptr, that identify the rows of A (m x k) and columns of
@@ -116,12 +117,15 @@ def fp8_mm_k(
         b_dtype: datatype of the B matrix
         USE_GDC: Whether to use PDL. True indicates use.
         base_k (int): Base offset along K dimension for current SPLIT_K group
+        K_STEP: Number of K elements per dot tile, or 0 to use BLOCK_K.
 
     """
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     # Step size along K for each iteration
-    STEP_K = BLOCK_K * SPLIT_K
+    if K_STEP == 0:
+        K_STEP = BLOCK_K
+    STEP_K = K_STEP * SPLIT_K
 
     # Total number of iterations (compile-time constant)
     num_iters = tl.cdiv(K, STEP_K)
@@ -129,12 +133,12 @@ def fp8_mm_k(
     for k in range(num_iters):
         # Current iteration's global K offset
         iter_k = k * STEP_K + base_k
-        block_end = iter_k + BLOCK_K
+        block_end = iter_k + K_STEP
 
         # Skip iterations that are entirely past the K boundary
         if not EVEN_K and iter_k >= K:
             pass
-        elif EVEN_K or block_end <= K:
+        elif (EVEN_K or block_end <= K) and K_STEP == BLOCK_K:
             # No masking needed: either K is evenly divisible (EVEN_K)
             # or this block fits entirely within K
             tiled_b = tl.load(b_ptr)
@@ -158,9 +162,9 @@ def fp8_mm_k(
                 use_fp8_w8a8,
             )
         else:
-            # Partial block at the tail: mask out-of-bounds elements
+            # Mask the tail and any padding in a smaller quantization group.
             k_offsets = tl.arange(0, BLOCK_K)
-            mask = iter_k + k_offsets < K
+            mask = (k_offsets < K_STEP) & (iter_k + k_offsets < K)
             tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
             if USE_GDC:
                 tl.extra.cuda.gdc_wait()
@@ -234,6 +238,7 @@ def do_shrink_kernel_fp8(
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
     launch_pdl: tl.constexpr,
+    K_STEP: tl.constexpr,
 ):
     """Given an array of integers that identifies the rows of A, ram,
     a lora index that identifies which LoRA to use from lora_ptr, lora_index,
@@ -285,8 +290,7 @@ def do_shrink_kernel_fp8(
 
             # b_scale: pre-compute N-dimension offset
             # We need to bake in the N-group offset since fp8_mm_k doesn't know pid_n
-            n_offset = pid_n * BLOCK_N
-            offs_ns = (n_offset + tl.arange(0, BLOCK_N)) // group_n
+            offs_ns = rbn // group_n
             # Base pointer with lora offset + N-group offset baked in, shape (BLOCK_N,)
             mm_b_scale_ptr = (
                 cur_b_scale_ptr
@@ -341,6 +345,7 @@ def do_shrink_kernel_fp8(
         cur_lora_ptr.dtype.element_ty,
         USE_GDC,
         base_k=pid_sk * BLOCK_K,
+        K_STEP=K_STEP,
     )
     # GDC launch dependents hints the runtime system to launch dependent kernels.
     if USE_GDC:

@@ -6,8 +6,11 @@ Punica: Multi-Tenant LoRA Serving.
 https://arxiv.org/abs/2310.18547
 """
 
+import math
+
 import torch
 
+import vllm.lora.ops.triton_ops.utils as lora_utils
 from vllm.lora.ops.triton_ops.fp8_kernel_utils import do_shrink_kernel_fp8
 from vllm.lora.ops.triton_ops.utils import _get_lora_a_ptr, get_lora_op_configs
 from vllm.triton_utils import tl, triton
@@ -123,6 +126,7 @@ def _lora_shrink_kernel_fp8(
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
     launch_pdl: tl.constexpr,
+    K_STEP: tl.constexpr,
 ):
     cta_n_num = tl.cdiv(N, BLOCK_N)
     cta_m_num = tl.cdiv(M, BLOCK_M)
@@ -214,6 +218,7 @@ def _lora_shrink_kernel_fp8(
         use_fp8_w8a8,
         per_channel_quant,
         launch_pdl,
+        K_STEP,
     )
 
 
@@ -302,11 +307,12 @@ def _lora_shrink_fp8(
     NUM_SLICES = len(lora_a_weights)
     MAX_LORAS = lora_ids.size(0)
 
-    # Triton kernel configs
+    # Keep every launch parameter independent of the batch size in BI mode,
+    # including when a user supplies per-batch tuned configurations.
     kernel_config = get_lora_op_configs(
         "shrink",
         max_loras=MAX_LORAS,
-        batch=M,
+        batch=128 if lora_utils.is_batch_invariant else M,
         hidden_size=K,
         rank=N,
         num_slices=NUM_SLICES,
@@ -320,6 +326,13 @@ def _lora_shrink_fp8(
     NUM_CTAS = kernel_config["num_ctas"]
     GROUP_SIZE_M = kernel_config.get("group_size_m", 8)
     assert BLOCK_K is not None and SPLIT_K is not None
+    if lora_utils.is_batch_invariant:
+        # Pad small quantization groups to the minimum FP8 dot tile.
+        K_STEP = math.gcd(256, group_k) if group_k > 0 and group_n > 0 else 256
+        BLOCK_K = max(32, K_STEP)
+        SPLIT_K = 1
+    else:
+        K_STEP = BLOCK_K
     EVEN_K = K % (BLOCK_K * SPLIT_K) == 0
 
     # Grid configuration with column-major ordering support
@@ -384,6 +397,7 @@ def _lora_shrink_fp8(
         use_fp8_w8a8,
         per_channel_quant,
         use_gdc,
+        K_STEP,
         num_warps=NUM_WARPS,
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,
