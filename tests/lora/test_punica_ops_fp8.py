@@ -925,7 +925,7 @@ def fp8_batch_invariant(monkeypatch, tmp_path, request):
             "1": {"512": {"16": config}},
             "128": {"512": {"16": {**config, "block_m": 64}}},
         }
-        name = torch.cuda.get_device_name().replace(" ", "_").replace("-", "_")
+        name = current_platform.get_device_name().replace(" ", "_").replace("-", "_")
         (tmp_path / f"{name}_SHRINK.json").write_text(
             json.dumps({"3": {"1": by_batch, "3": by_batch}})
         )
