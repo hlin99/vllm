@@ -626,3 +626,32 @@ Unused resident adapters are evicted in a deterministic global LRU order; this
 mode does not retain an additional CPU weight cache beyond the resident set.
 Coordination exchanges CPU metadata each execution step and loads adapters on
 the critical path, so it prioritizes consistency over asynchronous throughput.
+
+### Expert load balancing
+
+Expert LoRA adapters support synchronous and asynchronous EPLB with the Triton
+MoE backend. Resident adapters migrate with the base expert weights, including
+redundant expert copies. Dynamically loaded or replaced adapters use the current
+expert placement rather than the original EP partition.
+
+```bash
+vllm serve /path/to/moe-model \
+    --enable-lora \
+    --data-parallel-size 2 \
+    --enable-expert-parallel \
+    --kernel-config '{"moe_backend":"triton"}' \
+    --enable-eplb \
+    --eplb-config '{"num_redundant_experts":2,"use_async":true}'
+```
+
+The DP/EP restrictions above still apply, including the synchronous scheduler
+and 2D adapter format. Asynchronous EPLB does not require asynchronous scheduling.
+EPLB with LoRA also requires PP=1 and does not support fully sharded LoRA, elastic
+EP, fault tolerance, DBO, or speculative decoding.
+
+Each rank retains CPU adapter factors for all logical experts so it can activate
+an adapter after placement changes. GPU factors remain local to that rank, but
+EPLB transfer buffers and communication include every configured adapter slot.
+Shared factors do not migrate. Adapter slot updates drain any in-flight
+asynchronous rebalance and discard its uncommitted transfers before changing
+weights; frequent updates can therefore delay rebalancing.

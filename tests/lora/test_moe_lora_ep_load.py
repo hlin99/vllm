@@ -450,3 +450,246 @@ def test_lora_slots_dp2_ep(tmp_path, preload):
 
     model_path, paths = _make_moe_lora_checkpoint(tmp_path)
     asyncio.run(_check_lora_slots_dp_ep(model_path, paths, preload=preload))
+
+
+def _rebalance_lora_experts(worker, expert=0, leave_pending=False):
+    import time
+
+    state = worker.model_runner.eplb_state
+    assert state is not None
+    for model in state.model_states.values():
+        model.last_expert_load.fill_(1)
+        model.last_expert_load[:, expert] = 10000
+    state.rearrange(use_last_expert_load=True)
+    deadline = time.monotonic() + 60
+    if state.is_async:
+        while any(model.rebalanced for model in state.model_states.values()):
+            if leave_pending:
+                if all(
+                    state._all_ranks_result_ready(model)
+                    for model in state.model_states.values()
+                ):
+                    break
+            else:
+                state.step(is_dummy=True)
+            assert time.monotonic() < deadline, "EPLB transfer did not finish"
+            time.sleep(0.001)
+    return [
+        model.physical_to_logical_map.cpu().tolist()
+        for model in state.model_states.values()
+    ]
+
+
+def _lora_expert_placement(worker):
+    state = worker.model_runner.eplb_state
+    assert state is not None
+    return [
+        (model.physical_to_logical_map.cpu().tolist(), model.rebalanced)
+        for model in state.model_states.values()
+    ]
+
+
+def _update_lora_during_rebalance(worker, replacement_path, commit_first_layer):
+    import time
+
+    import msgspec
+
+    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+    from vllm.lora.request import LoRARequest
+
+    manager = worker.model_runner.lora_manager
+    slots = list(manager._dp_slots)
+    target = manager.get_slot_ids().index(2)
+    source = manager.get_slot_ids().index(1)
+    slot = slots[target]
+    assert slot is not None
+    slots[target] = msgspec.structs.replace(
+        slot,
+        request=LoRARequest("replacement", 2, replacement_path),
+        generation=slot.generation + 1,
+    )
+    manager.prepare_dp_loras(msgspec.msgpack.encode(slots))
+    before = _rebalance_lora_experts(worker, expert=2, leave_pending=True)
+    state = worker.model_runner.eplb_state
+    assert state is not None
+    assert all(model.rebalanced for model in state.model_states.values())
+    if commit_first_layer:
+        state.step(is_dummy=True)
+        deadline = time.monotonic() + 60
+        while not all(
+            state._all_ranks_result_ready(model)
+            for model in state.model_states.values()
+        ):
+            assert time.monotonic() < deadline, "Second EPLB layer did not arrive"
+            time.sleep(0.001)
+        assert all(
+            model.pending_result is not None and model.pending_result.layer_idx == 1
+            for model in state.model_states.values()
+        )
+        before = [entry[0] for entry in _lora_expert_placement(worker)]
+        assert all(mapping[0] != mapping[1] for mapping in before)
+    try:
+        manager.commit_dp_loras()
+        assert not any(model.rebalanced for model in state.model_states.values())
+        assert [entry[0] for entry in _lora_expert_placement(worker)] == before
+        for module in manager._adapter_manager.modules.values():
+            if isinstance(module, FusedMoEWithLoRA):
+                for buffers in (
+                    module.w13_lora_a_stacked,
+                    module.w13_lora_b_stacked,
+                    module.w2_lora_a_stacked,
+                    module.w2_lora_b_stacked,
+                ):
+                    for buffer in buffers:
+                        torch.testing.assert_close(
+                            buffer[target], buffer[source], atol=0, rtol=0
+                        )
+    finally:
+        manager.rollback_dp_loras()
+
+
+async def _check_eplb_lora(model_path, paths, use_async):
+    import asyncio
+
+    from vllm import SamplingParams
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.lora.request import LoRARequest
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    requests = {
+        0: None,
+        1: LoRARequest("a", 1, paths[0]),
+        2: LoRARequest("b", 2, paths[1]),
+    }
+
+    def args(eplb):
+        return AsyncEngineArgs(
+            model=model_path,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=64,
+            max_logprobs=128,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            gpu_memory_utilization=0.1,
+            enforce_eager=True,
+            enable_prefix_caching=False,
+            enable_lora=True,
+            max_loras=2,
+            max_lora_rank=8,
+            enable_mixed_moe_lora_format=True,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            enable_eplb=eplb,
+            eplb_config={
+                "num_redundant_experts": 2 if eplb else 0,
+                "use_async": use_async,
+                "step_interval": 100000,
+                "window_size": 8,
+            },
+            kernel_config={
+                "moe_backend": "triton",
+                "enable_flashinfer_autotune": False,
+            },
+        )
+
+    async def generate(engine, tag, adapter, rank):
+        final = None
+        async for output in engine.generate(
+            {"prompt_token_ids": [1, 7, 13, 29, 31]},
+            SamplingParams(
+                temperature=0,
+                max_tokens=3,
+                ignore_eos=True,
+                logprobs=-1,
+                detokenize=False,
+            ),
+            request_id=tag,
+            lora_request=requests[adapter],
+            data_parallel_rank=rank,
+        ):
+            final = output.outputs[0]
+        assert final is not None and final.logprobs is not None
+        return torch.tensor(
+            [[step[token].logprob for token in range(128)] for step in final.logprobs]
+        )
+
+    reference = {}
+    engine = AsyncLLM.from_engine_args(args(False))
+    try:
+        for adapter in requests:
+            reference[adapter] = await generate(engine, f"ref-{adapter}", adapter, 0)
+    finally:
+        engine.shutdown()
+    assert (reference[1][0] - reference[2][0]).abs().max() > 0.1
+
+    engine = AsyncLLM.from_engine_args(args(True))
+    try:
+        for adapter in (1, 2):
+            assert await engine.add_lora(requests[adapter])
+
+        async def check(tag, identities=(0, 1, 2)):
+            outputs = await asyncio.gather(
+                *(
+                    generate(engine, f"{tag}-{adapter}", adapter, index % 2)
+                    for index, adapter in enumerate(identities)
+                )
+            )
+            for adapter, output in zip(identities, outputs):
+                torch.testing.assert_close(
+                    output, reference[adapter], atol=0.02, rtol=0
+                )
+
+        await check("initial")
+        before = await engine.engine_core.call_utility_all_async(
+            "collective_rpc", _lora_expert_placement
+        )
+        after = await engine.engine_core.call_utility_all_async(
+            "collective_rpc", _rebalance_lora_experts
+        )
+        assert before[0][0][0][0] != after[0][0][0], "No expert placement changed"
+        await check("migrated")
+
+        if use_async:
+            for partial in (False, True):
+                await engine.engine_core.call_utility_all_async(
+                    "collective_rpc",
+                    _update_lora_during_rebalance,
+                    None,
+                    (paths[0], partial),
+                )
+                await check(f"after-pending-update-{partial}")
+        with pytest.raises(Exception, match="DP LoRA commit failed"):
+            await engine.add_lora(LoRARequest("incomplete", 4, paths[2]))
+        await check("after-failed-commit")
+        assert await engine.add_lora(LoRARequest("c", 3, paths[1]))
+        requests[3] = LoRARequest("c", 3, paths[1])
+        reference[3] = reference[2]
+        await check("new-after-migration", (0, 2, 3))
+
+        assert await engine.add_lora(
+            LoRARequest("replacement", 2, paths[0], load_inplace=True)
+        )
+        requests[2] = LoRARequest("replacement", 2, paths[0])
+        reference[2] = reference[1]
+        await check("replacement", (0, 2, 3))
+        assert await engine.remove_lora(3)
+        assert await engine.add_lora(requests[3])
+        await check("reload", (0, 2, 3))
+        with pytest.raises(Exception, match="DP LoRA preparation failed"):
+            await engine.add_lora(LoRARequest("missing", 4, "/missing/adapter"))
+        await check("after-failed-load", (0, 2, 3))
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@multi_gpu_test(num_gpus=2)
+def test_eplb_preserves_dynamic_moe_loras(tmp_path, monkeypatch, use_async):
+    """Migrated and redundant experts retain each adapter across slot updates."""
+    import asyncio
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    model_path, paths = _make_moe_lora_checkpoint(tmp_path)
+    asyncio.run(_check_eplb_lora(model_path, paths, use_async))

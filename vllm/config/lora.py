@@ -192,9 +192,22 @@ class LoRAConfig:
 
     def verify_with_vllm_config(self, vllm_config: "VllmConfig") -> None:
         """Validate DEP combinations and resolve synchronous scheduling."""
+        parallel = vllm_config.parallel_config
+        if parallel.enable_eplb and (
+            self.fully_sharded_loras
+            or parallel.pipeline_parallel_size != 1
+            or parallel.enable_elastic_ep
+            or parallel.enable_fault_tolerance
+            or parallel.enable_dbo
+            or vllm_config.speculative_config is not None
+        ):
+            raise ValueError(
+                "EPLB with LoRA requires PP=1 and fixed expert parallelism, "
+                "without fully sharded LoRA, fault tolerance, DBO or "
+                "speculative decoding"
+            )
         if not self.is_dp_ep(vllm_config.model_config, vllm_config.parallel_config):
             return
-        parallel = vllm_config.parallel_config
         if parallel.distributed_executor_backend == "external_launcher":
             raise ValueError("DP LoRA sync does not support external_launcher")
         if envs.VLLM_USE_RUST_FRONTEND:

@@ -53,6 +53,10 @@ class WorkerLoRAManager:
         if lora_config is None:
             raise ValueError("LoRA config must be set for WorkerLoRAManager.")
         self.lora_config: LoRAConfig = lora_config
+        if vllm_config.parallel_config.enable_eplb:
+            from vllm.lora.eplb import EplbLoRAModelManager
+
+            self._manager_cls = EplbLoRAModelManager
         self._dp_lora_warmup = False
         self.is_dp_ep_lora = vllm_config.is_dp_ep_lora
         self._dp_slots: list[LoRASlot | None] = [None] * lora_config.max_loras
@@ -174,6 +178,10 @@ class WorkerLoRAManager:
 
     def commit_dp_loras(self) -> None:
         assert self._dp_prepared is not None
+        from vllm.lora.eplb import EplbLoRAModelManager
+
+        if isinstance(self._adapter_manager, EplbLoRAModelManager):
+            self._adapter_manager.prepare_update()
         slots, loaded = self._dp_prepared
         for old, new in zip(self._dp_slots, slots):
             if old is not None and (

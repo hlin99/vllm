@@ -174,6 +174,12 @@ class EPLBController:
         )
         assert self.state is not None
         self.state.add_model(moe_model, model_config)
+        lora_manager = getattr(model, "lora_manager", None)
+        if lora_manager is not None:
+            from vllm.lora.eplb import EplbLoRAModelManager
+
+            if isinstance(lora_manager, EplbLoRAModelManager):
+                lora_manager.bind_eplb_state(self.state, model_config)
         self._has_registered_models = True
         return True
 

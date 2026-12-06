@@ -1035,17 +1035,11 @@ class LoRAModelManager:
             assert gate_up_proj_lora is not None
             assert down_proj_lora is not None
             if self._is_3d_moe_model:
-                local_num_experts = module.w13_lora_a_stacked[0].shape[1]
-                # The checkpoint holds weights for all global experts, but
-                # each EP rank owns only local_num_experts. Reshape against
-                # the adapter's actual expert count, then slice this rank's
-                # owned expert range before it gets copied into the local
-                # stacked buffer. For non-EP (local == global) this is a
-                # no-op slice.
+                # Reshape the checkpoint's global expert factors, then retain
+                # the expert range selected by the manager.
                 global_num_experts = module.global_num_experts
-                ep_rank = module.ep_rank
-                expert_start = ep_rank * local_num_experts
-                expert_end = expert_start + local_num_experts
+                expert_range = self._get_moe_lora_expert_range(module)
+                expert_start, expert_end = expert_range.start, expert_range.stop
 
                 # (num_experts,rank,input_size)
                 gate_up_proj_lora.lora_a = gate_up_proj_lora.lora_a.reshape(
@@ -1148,11 +1142,9 @@ class LoRAModelManager:
             # untouched so set_lora can raise a clear error if needed.
             return
 
-        local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_range = self._get_moe_lora_expert_range(module)
+        expert_start, expert_end = expert_range.start, expert_range.stop
 
         # Reshape and EP-slice into per-expert 3D tensors. This mirrors
         # `_stack_moe_lora_weights`; for non-EP runs the slice is a no-op.
@@ -1223,11 +1215,9 @@ class LoRAModelManager:
         if module_lora is None or not isinstance(module_lora.lora_a, list):
             return
 
-        local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_range = self._get_moe_lora_expert_range(module)
+        expert_start, expert_end = expert_range.start, expert_range.stop
 
         def _slice_local(t: torch.Tensor | None) -> torch.Tensor | None:
             if t is not None and t.shape[0] == global_num_experts:
@@ -1263,14 +1253,22 @@ class LoRAModelManager:
         if not getattr(module, "use_ep", False):
             return new_module_names
         global_num_experts = module.global_num_experts
-        local_num_experts = module.local_num_experts
-        ep_rank = module.ep_rank
         if global_num_experts <= 0 or len(new_module_names) % global_num_experts != 0:
             return new_module_names
         per_expert = len(new_module_names) // global_num_experts
-        start = ep_rank * local_num_experts * per_expert
-        end = start + local_num_experts * per_expert
+        expert_range = self._get_moe_lora_expert_range(module)
+        start = expert_range.start * per_expert
+        end = expert_range.stop * per_expert
         return new_module_names[start:end]
+
+    def _get_moe_lora_expert_range(self, module: FusedMoEWithLoRA) -> range:
+        local = (
+            module.w13_lora_a_stacked[0].shape[1]
+            if isinstance(module, FusedMoE3DWithLoRA)
+            else module.local_num_experts
+        )
+        start = module.ep_rank * local
+        return range(start, start + local)
 
     def _build_moe_ep_load_spec(self) -> MoEEPLoadSpec | None:
         """Per-rank slicing metadata for 2D RoutedEXperts LoRA modules."""

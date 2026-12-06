@@ -1643,7 +1643,7 @@ class Worker(WorkerBase):
         return self.model_runner.lora_manager.get_slot_ids()
 
     # Both methods are dispatched by DPLoRACoordinator._worker_errors.
-    def prepare_dp_loras(  # unref: ignore[unused-method]
+    def prepare_dp_loras(
         self, payload: bytes, extra_requests: list[LoRARequest] | None = None
     ) -> str | None:
         try:
@@ -1653,7 +1653,7 @@ class Worker(WorkerBase):
             return f"{type(exc).__name__}: {exc}"
         return None
 
-    def commit_dp_loras(self) -> str | None:  # unref: ignore[unused-method]
+    def commit_dp_loras(self) -> str | None:
         try:
             self.model_runner.lora_manager.commit_dp_loras()
         except Exception as exc:

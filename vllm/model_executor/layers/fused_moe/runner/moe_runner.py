@@ -281,6 +281,7 @@ class MoERunner(MoERunnerInterface):
         self.gate = gate
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
+        self.eplb_extra_weights: list[torch.Tensor] = []
         self.enable_dbo = enable_dbo
 
         # When both gates are present and FSE is enabled, fuse their
@@ -1102,7 +1103,7 @@ class MoERunner(MoERunnerInterface):
         return self.routed_experts._map_global_expert_id_to_local_expert_id(expert_id)
 
     def get_expert_weights(self) -> Iterable[torch.Tensor]:
-        return self.routed_experts.get_expert_weights()
+        return (*self.routed_experts.get_expert_weights(), *self.eplb_extra_weights)
 
     #
     # EPLB

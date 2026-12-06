@@ -98,6 +98,8 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
     @property
     def global_num_experts(self) -> int:
+        if self.moe_config.moe_parallel_config.enable_eplb:
+            return self.moe_config.num_logical_experts
         return self.moe_config.num_experts
 
     @property
@@ -414,9 +416,8 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         w1_lora_a, w2_lora_a, w3_lora_a = lora_a
         w1_lora_b, w2_lora_b, w3_lora_b = lora_b
 
-        # EP slicing is done once at add time in
-        # LoRAModelManager._slice_moe_lora_ep, so by here the cached
-        # tensors already match the local-expert dim of the stacked buffers.
+        # The manager prepares factors for the current local experts before
+        # activation.
         # For shared-loras adapters the w13 lora_A and w2 lora_B buffers are
         # collapsed to expert-dim 1: match each factor to the expert-dim of
         # the buffer it is copied into. A real shared factor already has

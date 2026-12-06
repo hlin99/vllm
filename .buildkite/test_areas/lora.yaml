@@ -53,6 +53,8 @@ steps:
   source_file_dependencies:
   - vllm/lora
   - vllm/model_executor/layers/fused_moe/
+  - vllm/distributed/eplb/
+  - vllm/v1/worker/gpu/eplb_utils.py
   - vllm/model_executor/models/transformers/moe.py
   - tests/lora
   working_dir: "/vllm-workspace/"
@@ -69,6 +71,7 @@ steps:
     - pytest -v -s -x tests/lora/test_qwen3_with_multi_loras.py
     - pytest -v -s -x tests/lora/test_olmoe_tp.py -k "not online"
     - pytest -v -s -x tests/lora/test_moe_lora_ep_load.py::test_lora_slots_dp2_ep
+    - pytest -v -s -x tests/lora/test_moe_lora_ep_load.py::test_eplb_preserves_dynamic_moe_loras
     - pytest -v -s -x tests/lora/test_gptoss_tp.py
     - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
     - pytest -v -s -x tests/lora/test_gemma4_tp.py
@@ -88,6 +91,8 @@ steps:
       source_file_dependencies:
       - vllm/lora
       - vllm/model_executor/layers/fused_moe/
+      - vllm/distributed/eplb/
+      - vllm/v1/worker/gpu/eplb_utils.py
       - vllm/model_executor/models/transformers/moe.py
       - vllm/platforms/rocm.py
       - tests/lora
@@ -99,6 +104,7 @@ steps:
       - pytest -v -s -x tests/lora/test_qwen3_with_multi_loras.py
       - pytest -v -s -x tests/lora/test_olmoe_tp.py -k "not online"
       - pytest -v -s -x tests/lora/test_moe_lora_ep_load.py::test_lora_slots_dp2_ep
+      - pytest -v -s -x tests/lora/test_moe_lora_ep_load.py::test_eplb_preserves_dynamic_moe_loras
       - pytest -v -s -x tests/lora/test_gptoss_tp.py
       - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
       - pytest -v -s -x tests/lora/test_gemma4_tp.py
