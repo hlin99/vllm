@@ -148,8 +148,8 @@ pub(crate) struct LoraManager {
     adapters: RwLock<IndexMap<String, LoadedLora>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
-    /// Serialize dynamic LoRA registry updates around engine utility calls.
-    update_lock: Mutex<()>,
+    /// Serialize updates and remember potentially inconsistent DP adapter slots.
+    update_lock: Mutex<bool>,
     /// Modalities whose `--default-mm-loras` adapter, registered under the
     /// modality's name, serves chat requests that name no adapter.
     default_mm_modalities: Vec<MmModality>,
@@ -185,6 +185,10 @@ pub(crate) enum LoadLoraError {
 pub(crate) enum UnloadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
+    #[error(
+        "Data-parallel LoRA adapters cannot be unloaded. Restart the engine to release adapter slots."
+    )]
+    StaticDataParallel,
     #[error("LoRA adapter `{lora_name}` is not loaded")]
     NotFound { lora_name: String },
     #[error(
@@ -271,7 +275,7 @@ impl LoraManager {
         Self {
             adapters: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
-            update_lock: Mutex::new(()),
+            update_lock: Mutex::new(false),
             default_mm_modalities: Vec::new(),
         }
     }
@@ -369,13 +373,31 @@ impl LoraManager {
             base_model_name,
             is_3d_lora_weight,
         } = module;
-        let _guard = self.update_lock.lock().await;
+        let mut load_failed = self.update_lock.lock().await;
         let adapters = self.adapters.read().await;
         let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
         if !load_inplace && existing_lora_int_id.is_some() {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
-
+        let ready = engine_core_client.ready_response();
+        let static_dp = ready.effective_data_parallel_size > 1;
+        if static_dp {
+            if load_inplace {
+                bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
+            }
+            if *load_failed {
+                bail_invalid_adapter!(
+                    "A previous LoRA load may have left DP ranks out of sync. \
+                     Restart the engine before loading another adapter."
+                );
+            }
+            if adapters.len() >= ready.max_loras as usize {
+                bail_invalid_adapter!(
+                    "Data-parallel LoRA GPU slots are full (max_loras={}).",
+                    ready.max_loras
+                );
+            }
+        }
         let lora_int_id = existing_lora_int_id
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
         let adapter = LoadedLora {
@@ -391,16 +413,28 @@ impl LoraManager {
             load_inplace,
             ..adapter.to_request()
         };
-        let loaded = engine_core_client.add_lora(&lora_request).await.map_err(|source| {
-            LoadLoraError::Engine {
-                lora_name: lora_name.clone(),
-                source,
-            }
+        // A cancelled load also leaves further DP updates blocked.
+        *load_failed = static_dp;
+        let loaded = engine_core_client.add_lora(&lora_request).await;
+        if static_dp && !matches!(&loaded, Ok(true)) {
+            let ranks = engine_core_client
+                .call_utility::<Vec<u64>, _>("list_loras", ())
+                .await
+                .map_err(|source| LoadLoraError::Engine {
+                    lora_name: lora_name.clone(),
+                    source,
+                })?;
+            *load_failed = ranks.iter().any(|ids| ids.contains(&lora_int_id));
+        }
+        let loaded = loaded.map_err(|source| LoadLoraError::Engine {
+            lora_name: lora_name.clone(),
+            source,
         })?;
         if !loaded {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
         self.adapters.write().await.insert(lora_name, adapter.clone());
+        *load_failed = false;
         Ok(adapter)
     }
 
@@ -412,6 +446,9 @@ impl LoraManager {
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
     ) -> Result<LoadedLora, UnloadLoraError> {
+        if engine_core_client.ready_response().effective_data_parallel_size > 1 {
+            return Err(UnloadLoraError::StaticDataParallel);
+        }
         let _guard = self.update_lock.lock().await;
         let adapter = self.adapters.read().await.get(lora_name).cloned().ok_or_else(|| {
             UnloadLoraError::NotFound {
