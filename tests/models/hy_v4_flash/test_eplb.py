@@ -3,18 +3,28 @@
 
 import pytest
 import torch
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 
 from vllm import SamplingParams
+from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.models.hy_v4_flash.configs import (
     SLIDING_ATTENTION,
     SPARSE_ATTENTION,
     HYV4FlashConfig,
+    HYV4FlashVLConfig,
 )
+from vllm.transformers_utils.processors.hy_v4 import HYV4VLImageProcessor
 from vllm.v1.metrics.reader import Counter
 
 
 def _load_experts(model):
-    backbone = model.model
+    language_model = (
+        model.get_language_model() if isinstance(model, SupportsMultiModal) else model
+    )
+    backbone = language_model.model
     experts = backbone.layers[0].mlp.experts.routed_experts
     weights = [
         (
@@ -45,10 +55,58 @@ def _physical_to_logical(worker):
     return state.physical_to_logical_map[0].tolist()
 
 
-@pytest.mark.parametrize("dfly", [False, True], ids=["target-only", "dfly"])
+def _save_vl_config(path, text_config):
+    tokens = [
+        "<pad>",
+        "<s>",
+        "</s>",
+        "[UNK]",
+        "<img>",
+        "</img>",
+        "<img_pad>",
+        "<img_nl>",
+        "<video>",
+        "</video>",
+        "<video_pad>",
+    ]
+    vocab = {token: index for index, token in enumerate(tokens)}
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        pad_token="<pad>",
+        bos_token="<s>",
+        eos_token="</s>",
+        additional_special_tokens=tokens[4:],
+    ).save_pretrained(path)
+    HYV4VLImageProcessor(
+        size={"shortest_edge": 32**2, "longest_edge": 64**2}
+    ).save_pretrained(path)
+    HYV4FlashVLConfig(
+        text_config=text_config,
+        vision_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "max_image_size": 64,
+            "use_image_newline_token": False,
+        },
+        image_start_token_id=4,
+        image_end_token_id=5,
+        image_token_id=6,
+        image_newline_token_id=7,
+        video_start_token_id=8,
+        video_end_token_id=9,
+        video_token_id=10,
+    ).save_pretrained(path)
+
+
+@pytest.mark.parametrize("mode", ["target-only", "dfly", "vl"])
 def test_flash_eplb_loads_replicas_and_rebalances(
-    vllm_runner, tmp_path, enable_pickle, dfly
+    vllm_runner, tmp_path, enable_pickle, mode
 ):
+    vl = mode == "vl"
+    dfly = mode == "dfly"
     config = HYV4FlashConfig(
         vocab_size=1024,
         hidden_size=256,
@@ -82,11 +140,15 @@ def test_flash_eplb_loads_replicas_and_rebalances(
                 dfly_mask_token_id=9,
             )
         )
-    config.save_pretrained(tmp_path)
+    if vl:
+        _save_vl_config(tmp_path, config)
+    else:
+        config.save_pretrained(tmp_path)
     with vllm_runner(
         str(tmp_path),
         load_format="dummy",
-        skip_tokenizer_init=True,
+        skip_tokenizer_init=not vl,
+        limit_mm_per_prompt={"image": 1, "video": 0} if vl else None,
         tensor_parallel_size=2,
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -113,10 +175,16 @@ def test_flash_eplb_loads_replicas_and_rebalances(
         loaded = runner.apply_model(_load_experts)
         assert sorted(slot for rank in loaded for slot in rank) == [0, 4]
 
-        outputs = runner.llm.generate(
-            [{"prompt_token_ids": [1, 2, 3]}],
-            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+        prompt = (
+            {
+                "prompt_token_ids": [1, 4, 6, 5],
+                "multi_modal_data": {"image": Image.new("RGB", (64, 64), "red")},
+            }
+            if vl
+            else {"prompt_token_ids": [1, 2, 3]}
         )
+        sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+        outputs = runner.llm.generate([prompt], sampling)
         assert len(outputs[0].outputs[0].token_ids) == 8
         if dfly:
             assert any(
@@ -127,3 +195,9 @@ def test_flash_eplb_loads_replicas_and_rebalances(
             )
         for placement in runner.llm.collective_rpc(_physical_to_logical):
             assert sorted(placement) == [0, 1, 2, 2, 3, 3]
+        if vl:
+            assert outputs[0].prompt_token_ids.count(6) == 4
+            prompt["multi_modal_data"] = {"image": Image.new("RGB", (32, 32), "blue")}
+            (output,) = runner.llm.generate([prompt], sampling)
+            assert output.prompt_token_ids.count(6) == 1
+            assert len(output.outputs[0].token_ids) == 8
