@@ -260,13 +260,8 @@ class HYV4FlashConfig(HYV4Config):
                 raise ValueError(f"HYV4 Flash requires {name}=1")
         if parallel.enable_dbo:
             raise ValueError("HYV4 Flash does not support dual batch overlap")
-        if parallel.enable_eplb and (
-            parallel.enable_elastic_ep
-            or parallel.eplb_config.initial_placement is not None
-        ):
-            raise ValueError(
-                "HYV4 Flash EPLB requires fixed ranks and default expert placement"
-            )
+        if parallel.enable_eplb and parallel.eplb_config.initial_placement is not None:
+            raise ValueError("HYV4 Flash EPLB requires default expert placement")
         tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:
@@ -296,17 +291,16 @@ class HYV4FlashConfig(HYV4Config):
             return
         if not parallel.enable_expert_parallel:
             raise ValueError("Flash DP requires expert parallelism")
-        if (
-            parallel.enable_elastic_ep
-            or parallel.enable_fault_tolerance
-            or parallel.use_ubatching
-        ):
-            raise ValueError("Flash DP requires fixed ranks without microbatching")
+        if parallel.enable_fault_tolerance or parallel.use_ubatching:
+            raise ValueError(
+                "Flash DP does not support fault tolerance or microbatching"
+            )
         if parallel.nnodes != 1:
             raise ValueError("Flash DP currently requires a single-node topology")
         if parallel.expert_placement_strategy != "linear":
             raise ValueError("Flash DP requires linear expert placement")
-        if self.n_routed_experts % ep:
+        # Elastic EP balances physical slots, including replicas, across ranks.
+        if not parallel.enable_elastic_ep and self.n_routed_experts % ep:
             raise ValueError("Flash DP requires experts evenly divisible by DP * TP")
         if parallel.all2all_backend not in ("allgather_reducescatter", "passthrough"):
             raise ValueError("Flash DP requires allgather_reducescatter or passthrough")

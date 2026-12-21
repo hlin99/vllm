@@ -78,6 +78,8 @@ class HYV4FlashVLForConditionalGeneration(HYV4VLForConditionalGeneration):
 
     def __init__(self, *, vllm_config, prefix=""):
         _text_model.validate_platform()
+        if vllm_config.parallel_config.enable_elastic_ep:
+            raise ValueError("HYV4 Flash VL does not support Elastic EP")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.language_model.token_lookback_depth
         engram_hash = self.language_model.model.engram_hash

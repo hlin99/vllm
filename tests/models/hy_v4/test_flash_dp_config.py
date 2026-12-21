@@ -44,22 +44,30 @@ def test_flash_dp_rejects_unsupported_all2all_backends(backend: str):
         config.verify_parallel_config(_make_parallel(backend))
 
 
-@pytest.mark.parametrize(
-    ("elastic_ep", "initial_placement"),
-    [(True, None), (False, "placement.npz")],
-    ids=["elastic-ep", "custom-placement"],
-)
-def test_flash_config_rejects_unsupported_eplb_layout(elastic_ep, initial_placement):
+def test_flash_config_rejects_custom_initial_placement():
     parallel = ParallelConfig(
         tensor_parallel_size=2,
         distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_eplb=True,
-        enable_elastic_ep=elastic_ep,
-        eplb_config=EPLBConfig(use_async=False, initial_placement=initial_placement),
+        eplb_config=EPLBConfig(use_async=False, initial_placement="placement.npz"),
     )
     with pytest.raises(
         ValueError,
-        match="HYV4 Flash EPLB requires fixed ranks and default expert placement",
+        match="HYV4 Flash EPLB requires default expert placement",
     ):
         HYV4FlashConfig().verify_parallel_config(parallel)
+
+
+def test_flash_elastic_ep_allows_replicas_to_fill_rank_slots():
+    parallel = ParallelConfig(
+        data_parallel_size=3,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(use_async=False, num_redundant_experts=2),
+    )
+    HYV4FlashConfig(n_routed_experts=4, num_experts_per_tok=2).verify_parallel_config(
+        parallel
+    )
