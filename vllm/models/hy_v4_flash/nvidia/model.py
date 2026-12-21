@@ -216,13 +216,6 @@ class HYV4FlashForCausalLM(
         validate_platform()
         parallel = vllm_config.parallel_config
         if parallel.enable_eplb:
-            if (
-                parallel.enable_elastic_ep
-                or parallel.eplb_config.initial_placement is not None
-            ):
-                raise ValueError(
-                    "HYV4 Flash EPLB requires fixed ranks and default expert placement"
-                )
             vllm_config.model_config.hf_text_config.verify_parallel_config(parallel)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)

@@ -252,6 +252,13 @@ class HYV4FlashConfig(HYV4Config):
                     )
 
     def verify_parallel_config(self, parallel: "ParallelConfig") -> None:
+        if parallel.enable_eplb and (
+            parallel.enable_elastic_ep
+            or parallel.eplb_config.initial_placement is not None
+        ):
+            raise ValueError(
+                "HYV4 Flash EPLB requires fixed ranks and default expert placement"
+            )
         for name in (
             "prefill_context_parallel_size",
             "decode_context_parallel_size",

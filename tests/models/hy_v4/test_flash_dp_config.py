@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm.config import EPLBConfig, ParallelConfig
 from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
 
@@ -41,3 +42,24 @@ def test_flash_dp_rejects_unsupported_all2all_backends(backend: str):
         ValueError, match="Flash DP requires allgather_reducescatter or passthrough"
     ):
         config.verify_parallel_config(_make_parallel(backend))
+
+
+@pytest.mark.parametrize(
+    ("elastic_ep", "initial_placement"),
+    [(True, None), (False, "placement.npz")],
+    ids=["elastic-ep", "custom-placement"],
+)
+def test_flash_config_rejects_unsupported_eplb_layout(elastic_ep, initial_placement):
+    parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=elastic_ep,
+        eplb_config=EPLBConfig(use_async=False, initial_placement=initial_placement),
+    )
+    with pytest.raises(
+        ValueError,
+        match="HYV4 Flash EPLB requires fixed ranks and default expert placement",
+    ):
+        HYV4FlashConfig().verify_parallel_config(parallel)
