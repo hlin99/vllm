@@ -1158,6 +1158,8 @@ from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
 from vllm.plugins.endpoint_plugins.interface import (
     start_endpoint_plugins, stop_endpoint_plugins)
 
+assert "vllm.engine.protocol" not in sys.modules
+
 class Exiting(DummyAdminEndpointPlugin):
     name = "exiting"
     async def start(self, state):

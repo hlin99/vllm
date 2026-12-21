@@ -40,13 +40,13 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import State
 from starlette.routing import BaseRoute
 
-from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.launchers.utils.constants import (
     ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT,
 )
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    from vllm.engine.protocol import EngineClient
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
@@ -187,7 +187,7 @@ def attach_endpoint_plugins(
 
 
 async def init_endpoint_plugins_state(
-    engine_client: EngineClient | None, state: State, args: Namespace
+    engine_client: "EngineClient | None", state: State, args: Namespace
 ) -> None:
     """Phase B of endpoint plugin wiring: initialize per app plugin state.
 
