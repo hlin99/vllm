@@ -691,6 +691,7 @@ steps:
   - vllm/models/hy_v4/nvidia/flashmla_sparse.py
   - vllm/models/hy_v4/nvidia/model.py
   - vllm/models/hy_v4/nvidia/moe.py
+  - vllm/models/hy_v4_flash/
   - vllm/models/hy_v4/common/mrope.py
   - vllm/models/hy_v4/common/sequence_parallel.py
   - vllm/models/hy_v4/weight_utils.py
@@ -706,12 +707,14 @@ steps:
   - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
   - tests/models/hy_v4/test_shardq_sinks.py
   - tests/models/hy_v4/test_sequence_parallel.py
+  - tests/models/hy_v4_flash/test_eplb.py
   commands:
   - >-
     pytest -v -s
     tests/models/deepseek_v32/test_shardq_sequence_parallel.py
     tests/models/hy_v4/test_shardq_sinks.py
     tests/models/hy_v4/test_sequence_parallel.py
+    tests/models/hy_v4_flash/test_eplb.py
   mirror:
     amd:
       label: ":amd: (MI355) HY4 and ShardQ Distributed"
