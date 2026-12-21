@@ -252,13 +252,6 @@ class HYV4FlashConfig(HYV4Config):
                     )
 
     def verify_parallel_config(self, parallel: "ParallelConfig") -> None:
-        if parallel.enable_eplb and (
-            parallel.enable_elastic_ep
-            or parallel.eplb_config.initial_placement is not None
-        ):
-            raise ValueError(
-                "HYV4 Flash EPLB requires fixed ranks and default expert placement"
-            )
         for name in (
             "prefill_context_parallel_size",
             "decode_context_parallel_size",
@@ -267,6 +260,13 @@ class HYV4FlashConfig(HYV4Config):
                 raise ValueError(f"HYV4 Flash requires {name}=1")
         if parallel.enable_dbo:
             raise ValueError("HYV4 Flash does not support dual batch overlap")
+        if parallel.enable_eplb and (
+            parallel.enable_elastic_ep
+            or parallel.eplb_config.initial_placement is not None
+        ):
+            raise ValueError(
+                "HYV4 Flash EPLB requires fixed ranks and default expert placement"
+            )
         tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:
