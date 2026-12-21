@@ -15,8 +15,6 @@ class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
 
     @classmethod
     def verify_target_parallel_config(cls, spec):
-        if spec.target_parallel_config.enable_elastic_ep:
-            raise ValueError("HYV4 Flash DFly does not support Elastic EP")
         spec.target_model_config.hf_text_config.verify_parallel_config(
             spec.target_parallel_config
         )

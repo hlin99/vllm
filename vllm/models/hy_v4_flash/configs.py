@@ -260,9 +260,19 @@ class HYV4FlashConfig(HYV4Config):
                 raise ValueError(f"HYV4 Flash requires {name}=1")
         if parallel.enable_dbo:
             raise ValueError("HYV4 Flash does not support dual batch overlap")
-        if parallel.enable_eplb and parallel.eplb_config.initial_placement is not None:
-            raise ValueError("HYV4 Flash EPLB requires default expert placement")
         tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
+        ep = dp * tp if parallel.enable_expert_parallel else 1
+        num_experts = self.n_routed_experts
+        if parallel.enable_eplb:
+            if parallel.eplb_config.initial_placement is not None:
+                raise ValueError("HYV4 Flash EPLB requires default expert placement")
+            if parallel.enable_elastic_ep:
+                from vllm.config.parallel import get_min_num_redundant_experts
+
+                redundant = parallel.eplb_config.num_redundant_experts
+                if redundant is None:
+                    redundant = get_min_num_redundant_experts(num_experts, ep)
+                num_experts += redundant
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:
                 raise ValueError(f"{name} must be divisible by tensor_parallel_size")
@@ -282,11 +292,8 @@ class HYV4FlashConfig(HYV4Config):
             raise ValueError(
                 "Engram requires at least one complete hash head per TP rank"
             )
-        ep = dp * tp if parallel.enable_expert_parallel else 1
-        if parallel.enable_expert_parallel and self.n_routed_experts < ep:
-            raise ValueError(
-                f"Flash has {self.n_routed_experts} experts for {ep} EP ranks"
-            )
+        if parallel.enable_expert_parallel and num_experts < ep:
+            raise ValueError(f"Flash has {num_experts} experts for {ep} EP ranks")
         if dp == 1:
             return
         if not parallel.enable_expert_parallel:
@@ -299,8 +306,7 @@ class HYV4FlashConfig(HYV4Config):
             raise ValueError("Flash DP currently requires a single-node topology")
         if parallel.expert_placement_strategy != "linear":
             raise ValueError("Flash DP requires linear expert placement")
-        # Elastic EP balances physical slots, including replicas, across ranks.
-        if not parallel.enable_elastic_ep and self.n_routed_experts % ep:
+        if num_experts % ep:
             raise ValueError("Flash DP requires experts evenly divisible by DP * TP")
         if parallel.all2all_backend not in ("allgather_reducescatter", "passthrough"):
             raise ValueError("Flash DP requires allgather_reducescatter or passthrough")

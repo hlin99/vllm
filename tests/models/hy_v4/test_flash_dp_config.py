@@ -59,14 +59,20 @@ def test_flash_config_rejects_custom_initial_placement():
         HYV4FlashConfig().verify_parallel_config(parallel)
 
 
-def test_flash_elastic_ep_allows_replicas_to_fill_rank_slots():
+@pytest.mark.parametrize("num_redundant_experts", [None, 2])
+def test_flash_elastic_ep_allows_replicas_to_fill_rank_slots(num_redundant_experts):
+    eplb_config = (
+        EPLBConfig(use_async=False)
+        if num_redundant_experts is None
+        else EPLBConfig(use_async=False, num_redundant_experts=num_redundant_experts)
+    )
     parallel = ParallelConfig(
         data_parallel_size=3,
         distributed_executor_backend="mp",
         enable_expert_parallel=True,
         enable_eplb=True,
         enable_elastic_ep=True,
-        eplb_config=EPLBConfig(use_async=False, num_redundant_experts=2),
+        eplb_config=eplb_config,
     )
     HYV4FlashConfig(n_routed_experts=4, num_experts_per_tok=2).verify_parallel_config(
         parallel
