@@ -55,6 +55,15 @@ def _physical_to_logical(worker):
     return state.physical_to_logical_map[0].tolist()
 
 
+def _encode_without_experts(worker):
+    runner = worker.model_runner
+    (embedding,) = runner.model.embed_multimodal(
+        pixel_values=torch.zeros(4, 3 * 16**2, device=worker.device),
+        image_grid_thw=torch.tensor([[1, 2, 2]]),
+    )
+    return list(embedding.shape), len(runner.eplb.state.model_states)
+
+
 def _save_vl_config(path, text_config):
     tokens = [
         "<pad>",
@@ -101,11 +110,10 @@ def _save_vl_config(path, text_config):
     ).save_pretrained(path)
 
 
-@pytest.mark.parametrize("mode", ["target-only", "dfly", "vl"])
-def test_flash_eplb_loads_replicas_and_rebalances(
-    vllm_runner, tmp_path, enable_pickle, mode
-):
-    vl = mode == "vl"
+@pytest.mark.parametrize("mode", ["target-only", "dfly", "vl", "encoder-only"])
+def test_flash_eplb(vllm_runner, tmp_path, enable_pickle, mode):
+    encoder_only = mode == "encoder-only"
+    vl = mode in ("vl", "encoder-only")
     dfly = mode == "dfly"
     config = HYV4FlashConfig(
         vocab_size=1024,
@@ -149,6 +157,7 @@ def test_flash_eplb_loads_replicas_and_rebalances(
         load_format="dummy",
         skip_tokenizer_init=not vl,
         limit_mm_per_prompt={"image": 1, "video": 0} if vl else None,
+        mm_encoder_only=encoder_only,
         tensor_parallel_size=2,
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -172,6 +181,12 @@ def test_flash_eplb_loads_replicas_and_rebalances(
         gpu_memory_utilization=0.1,
         kv_cache_memory_bytes=32 << 20,
     ) as runner:
+        if encoder_only:
+            assert (
+                runner.llm.collective_rpc(_encode_without_experts)
+                == [([1, config.hidden_size], 0)] * 2
+            )
+            return
         loaded = runner.apply_model(_load_experts)
         assert sorted(slot for rank in loaded for slot in rank) == [0, 4]
 
