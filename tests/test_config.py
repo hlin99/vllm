@@ -3912,7 +3912,7 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
-    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 0)
     target_parallel_config = _eplb_parallel_config(0)
     target_parallel_config.enable_elastic_ep = True
 
@@ -3940,7 +3940,7 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
+def test_dspark_draft_requires_eplb_with_elastic_ep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
@@ -3948,19 +3948,15 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
     target_parallel_config = _eplb_parallel_config(4)
     target_parallel_config.enable_elastic_ep = True
+    target_parallel_config.eplb_config.use_async = False
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            "EPLB for a DSpark draft is not supported with Elastic EP. "
-            "Set speculative_config.draft_enable_eplb=false to disable draft EPLB."
-        ),
-    ):
+    with pytest.raises(ValueError, match="draft_enable_eplb=true"):
         SpeculativeConfig(
             method="dspark",
             num_speculative_tokens=1,
             target_model_config=target_model_config,
             target_parallel_config=target_parallel_config,
+            draft_enable_eplb=False,
         )
 
     speculative_config = SpeculativeConfig(
@@ -3968,9 +3964,8 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
         num_speculative_tokens=1,
         target_model_config=target_model_config,
         target_parallel_config=target_parallel_config,
-        draft_enable_eplb=False,
     )
-    assert not speculative_config.draft_enable_eplb
+    assert speculative_config.resolved_draft_num_redundant_experts == 0
 
 
 @pytest.mark.skip_global_cleanup
